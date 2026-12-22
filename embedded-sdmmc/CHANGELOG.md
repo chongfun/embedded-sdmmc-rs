@@ -37,6 +37,9 @@ The format is based on [Keep a Changelog] and this project adheres to [Semantic 
   `read_blocks` leaves both cached. A `VolumeManager` is 520 bytes larger.
   FAT sectors now go through `BlockCache::read_fat`, `read_fat_mut` and
   `write_back_fat`, which replaces `write_back_with_duplicate`.
+- A `VolumeManager` remembers up to 16 places along the cluster chain of the
+  open file followed furthest. A seek behind the current cluster starts from
+  the nearest one instead of the start of the file. This takes 80 bytes.
 
 ### Fixed
 

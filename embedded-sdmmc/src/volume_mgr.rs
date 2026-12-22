@@ -16,7 +16,7 @@ use crate::{
     debug, fat,
     filesystem::{
         Attributes, ClusterId, DirEntry, DirectoryInfo, FileInfo, HandleGenerator, LfnBuffer,
-        MAX_FILE_SIZE, Mode, RawDirectory, RawFile, TimeSource, ToShortFileName,
+        MAX_FILE_SIZE, Mode, RawDirectory, RawFile, SeekCheckpoints, TimeSource, ToShortFileName,
     },
     trace,
 };
@@ -95,6 +95,7 @@ where
             time_source,
             data: RefCell::new(VolumeManagerData {
                 block_cache: BlockCache::new(block_device),
+                checkpoints: SeekCheckpoints::new(),
                 id_generator: HandleGenerator::new(id_offset),
                 open_volumes: Vec::new(),
                 open_dirs: Vec::new(),
@@ -110,6 +111,8 @@ where
     {
         let mut data = self.data.borrow_mut();
 
+        // The caller may write any block, FAT sectors included.
+        data.checkpoints.clear();
         f(data.block_cache.block_device())
     }
 
@@ -731,6 +734,7 @@ where
                                 // freeing any clusters. A failed FAT write cannot
                                 // leave a live entry claiming freed data.
                                 fat.write_entry_to_disk(&mut data.block_cache, &file.entry)?;
+                                data.checkpoints.clear();
                                 fat.truncate_cluster_chain(
                                     &mut data.block_cache,
                                     file.entry.cluster,
@@ -886,6 +890,7 @@ where
                                 // freeing any clusters. A failed FAT write cannot
                                 // leave a live entry claiming freed data.
                                 fat.write_entry_to_disk(&mut data.block_cache, &file.entry)?;
+                                data.checkpoints.clear();
                                 fat.truncate_cluster_chain(
                                     &mut data.block_cache,
                                     file.entry.cluster,
@@ -1680,6 +1685,7 @@ where
         let volume_idx = data.get_volume_by_id(volume)?;
         match &mut data.open_volumes[volume_idx].volume_type {
             VolumeType::Fat(fat) => {
+                data.checkpoints.clear();
                 fat.free_one_cluster(&mut data.block_cache, cluster)?;
             }
         }
@@ -1789,6 +1795,7 @@ where
                 if reclaim {
                     // Unlink before freeing. Power loss can leak storage, not
                     // strand a still-listed file with freed data clusters.
+                    data.checkpoints.clear();
                     fat.free_cluster_chain(&mut data.block_cache, dir_entry.cluster)?;
                 }
             }
@@ -1868,8 +1875,8 @@ where
             let mut current_cluster = data.open_files[file_idx].current_cluster;
             let (block_idx, block_offset, block_avail) = data.find_data_on_disk(
                 volume_idx,
+                file_idx,
                 &mut current_cluster,
-                data.open_files[file_idx].entry.cluster,
                 data.open_files[file_idx].current_offset,
             )?;
             data.open_files[file_idx].current_cluster = current_cluster;
@@ -1934,12 +1941,8 @@ where
         while filled < blocks.len() && !data.open_files[file_idx].eof() {
             let mut current_cluster = data.open_files[file_idx].current_cluster;
             let offset = data.open_files[file_idx].current_offset;
-            let (block_idx, _, _) = data.find_data_on_disk(
-                volume_idx,
-                &mut current_cluster,
-                data.open_files[file_idx].entry.cluster,
-                offset,
-            )?;
+            let (block_idx, _, _) =
+                data.find_data_on_disk(volume_idx, file_idx, &mut current_cluster, offset)?;
             data.open_files[file_idx].current_cluster = current_cluster;
             let left_in_cluster =
                 ((bytes_per_cluster - (offset - current_cluster.0)) / Block::LEN_U32) as usize;
@@ -2027,8 +2030,8 @@ where
             let current_offset = data.open_files[file_idx].current_offset;
             let (block_idx, block_offset, block_avail) = match data.find_data_on_disk(
                 volume_idx,
+                file_idx,
                 &mut current_cluster,
-                data.open_files[file_idx].entry.cluster,
                 current_offset,
             ) {
                 Ok(vars) => {
@@ -2047,6 +2050,7 @@ where
                             // answer says nothing about free space, and a
                             // caller told "full" reasonably starts deleting
                             // things to make room.
+                            data.checkpoints.clear_file(file);
                             if let Err(error) = fat.alloc_cluster(
                                 &mut data.block_cache,
                                 Some(current_cluster.1),
@@ -2061,8 +2065,8 @@ where
                             let new_offset = data
                                 .find_data_on_disk(
                                     volume_idx,
+                                    file_idx,
                                     &mut current_cluster,
-                                    data.open_files[file_idx].entry.cluster,
                                     data.open_files[file_idx].current_offset,
                                 )
                                 .map_err(|error| match error {
@@ -2122,6 +2126,7 @@ where
         let flush_result = self.flush_file(file);
         let mut data = self.data.try_borrow_mut().map_err(|_| Error::LockError)?;
         let file_idx = data.get_file_by_id(file)?;
+        data.checkpoints.clear_file(file);
         data.open_files.swap_remove(file_idx);
         flush_result
     }
@@ -2340,6 +2345,7 @@ struct VolumeManagerData<
 {
     id_generator: HandleGenerator,
     block_cache: BlockCache<D>,
+    checkpoints: SeekCheckpoints,
     open_volumes: Vec<VolumeInfo, MAX_VOLUMES>,
     open_dirs: Vec<DirectoryInfo, MAX_DIRS>,
     open_files: Vec<FileInfo, MAX_FILES>,
@@ -2445,8 +2451,8 @@ where
     fn find_data_on_disk(
         &mut self,
         volume_idx: usize,
+        file_idx: usize,
         start: &mut (u32, ClusterId),
-        file_start: ClusterId,
         desired_offset: u32,
     ) -> Result<(BlockIdx, usize, usize), Error<D::Error>>
     where
@@ -2455,12 +2461,21 @@ where
         let bytes_per_cluster = match &self.open_volumes[volume_idx].volume_type {
             VolumeType::Fat(fat) => fat.bytes_per_cluster(),
         };
+        let file = self.open_files[file_idx].raw_file;
         // do we need to be before our start point?
         if desired_offset < start.0 {
             // user wants to go backwards - start from the beginning of the file
             // because the FAT is only a singly-linked list.
-            start.0 = 0;
-            start.1 = file_start;
+            *start = (0, self.open_files[file_idx].entry.cluster);
+        }
+        // A checkpoint may lie between there and where we are going.
+        if let Some((index, cluster)) = self
+            .checkpoints
+            .at_or_before(file, desired_offset / bytes_per_cluster)
+        {
+            if index * bytes_per_cluster > start.0 {
+                *start = (index * bytes_per_cluster, cluster);
+            }
         }
         // How many clusters forward do we need to go?
         let offset_from_cluster = desired_offset - start.0;
@@ -2471,6 +2486,8 @@ where
                 VolumeType::Fat(fat) => fat.next_cluster(&mut self.block_cache, start.1)?,
             };
             start.0 += bytes_per_cluster;
+            self.checkpoints
+                .passed(file, start.0 / bytes_per_cluster, start.1);
         }
         // How many blocks in are we now?
         let offset_from_cluster = desired_offset - start.0;
