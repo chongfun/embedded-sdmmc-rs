@@ -30,6 +30,14 @@ The format is based on [Keep a Changelog] and this project adheres to [Semantic 
   whatever its buffer size, which on an SPI card is a command and a token
   wait per block. The position must be on a block boundary.
 
+### Changed
+
+- `BlockCache` keeps one FAT sector beside its data sector, so following a
+  file's cluster chain and reading the file no longer evict each other, and
+  `read_blocks` leaves both cached. A `VolumeManager` is 520 bytes larger.
+  FAT sectors now go through `BlockCache::read_fat`, `read_fat_mut` and
+  `write_back_fat`, which replaces `write_back_with_duplicate`.
+
 ### Fixed
 
 - Synchronize with upstream's FAT16/FAT32 allocation bounds, ordinary

@@ -327,14 +327,52 @@ impl RawVolume {
     }
 }
 
+/// One cached sector.
+#[derive(Debug)]
+struct CacheSlot {
+    block: [Block; 1],
+    block_idx: Option<BlockIdx>,
+}
+
+impl CacheSlot {
+    fn new() -> Self {
+        CacheSlot {
+            block: [Block::new()],
+            block_idx: None,
+        }
+    }
+
+    /// Make this slot hold `block_idx`, reading it if it does not already.
+    fn load<D: BlockDevice>(&mut self, device: &D, block_idx: BlockIdx) -> Result<(), D::Error> {
+        if self.block_idx != Some(block_idx) {
+            self.block_idx = None;
+            device.read(&mut self.block, block_idx)?;
+            self.block_idx = Some(block_idx);
+        }
+        Ok(())
+    }
+
+    /// Forget the sector if it is `block_idx`.
+    fn evict(&mut self, block_idx: BlockIdx) {
+        if self.block_idx == Some(block_idx) {
+            self.block_idx = None;
+        }
+    }
+}
+
 /// A caching layer for block devices
 ///
-/// Caches a single block.
+/// Caches one sector of data or directory entries, and beside it one sector
+/// of the File Allocation Table, so that following a file's cluster chain and
+/// reading the file do not evict each other.
+///
+/// A sector is never in both slots: loading it into one drops it from the
+/// other. Both are written through, so a dropped sector loses nothing.
 #[derive(Debug)]
 pub struct BlockCache<D> {
     block_device: D,
-    block: [Block; 1],
-    block_idx: Option<BlockIdx>,
+    data: CacheSlot,
+    fat: CacheSlot,
 }
 
 impl<D> BlockCache<D>
@@ -345,85 +383,100 @@ where
     pub fn new(block_device: D) -> Self {
         BlockCache {
             block_device,
-            block: [Block::new()],
-            block_idx: None,
+            data: CacheSlot::new(),
+            fat: CacheSlot::new(),
         }
     }
 
     /// Read a block, and return a reference to it.
+    ///
+    /// For a sector of the FAT use [`Self::read_fat`].
     pub fn read(&mut self, block_idx: BlockIdx) -> Result<&Block, D::Error> {
-        if self.block_idx != Some(block_idx) {
-            self.block_idx = None;
-            self.block_device.read(&mut self.block, block_idx)?;
-            self.block_idx = Some(block_idx);
-        }
-        Ok(&self.block[0])
+        self.read_mut(block_idx).map(|block| &*block)
     }
 
     /// Read a block, and return a reference to it.
+    ///
+    /// For a sector of the FAT use [`Self::read_fat_mut`].
     pub fn read_mut(&mut self, block_idx: BlockIdx) -> Result<&mut Block, D::Error> {
-        if self.block_idx != Some(block_idx) {
-            self.block_idx = None;
-            self.block_device.read(&mut self.block, block_idx)?;
-            self.block_idx = Some(block_idx);
-        }
-        Ok(&mut self.block[0])
+        self.fat.evict(block_idx);
+        self.data.load(&self.block_device, block_idx)?;
+        Ok(&mut self.data.block[0])
+    }
+
+    /// Read a sector of the FAT, and return a reference to it.
+    pub fn read_fat(&mut self, block_idx: BlockIdx) -> Result<&Block, D::Error> {
+        self.read_fat_mut(block_idx).map(|block| &*block)
+    }
+
+    /// Read a sector of the FAT, and return a reference to it.
+    pub fn read_fat_mut(&mut self, block_idx: BlockIdx) -> Result<&mut Block, D::Error> {
+        self.data.evict(block_idx);
+        self.fat.load(&self.block_device, block_idx)?;
+        Ok(&mut self.fat.block[0])
+    }
+
+    /// Read a run of blocks straight from the device, past both slots.
+    ///
+    /// Reading changes nothing on the disk, so what is cached stays valid.
+    pub fn read_past(&mut self, blocks: &mut [Block], start: BlockIdx) -> Result<(), D::Error> {
+        self.block_device.read(blocks, start)
     }
 
     /// Write back a block you read with [`Self::read_mut`] and then modified.
     ///
     /// If the write fails the cached copy is dropped, because it holds changes
     /// that are not on the disk and must not be able to reach it later. The
-    /// cache is a single sector, so a caller that modifies a second entry in
+    /// slot is a single sector, so a caller that modifies a second entry in
     /// the same sector after a failed write would otherwise write both of them
     /// out together -- committing the change it had just been told had failed.
     pub fn write_back(&mut self) -> Result<(), D::Error> {
         let result = self.block_device.write(
-            &self.block,
-            self.block_idx.expect("write_back with no read"),
+            &self.data.block,
+            self.data.block_idx.expect("write_back with no read"),
         );
         if result.is_err() {
-            self.invalidate();
+            self.data.block_idx = None;
         }
         result
     }
 
-    /// Write back a block you read with [`Self::read_mut`] and then modified, but to two locations.
+    /// Write back a FAT sector you read with [`Self::read_fat_mut`] and then
+    /// modified, and the same sector of the second FAT if there is one.
     ///
-    /// This is useful for updating two File Allocation Tables.
-    ///
-    /// As with [`Self::write_back`], a failure drops the cached copy.
-    pub fn write_back_with_duplicate(&mut self, duplicate: BlockIdx) -> Result<(), D::Error> {
-        let result = (|| {
-            self.block_device.write(
-                &self.block,
-                self.block_idx.expect("write_back with no read"),
-            )?;
-            self.block_device.write(&self.block, duplicate)
-        })();
+    /// As with [`Self::write_back`], a failure drops the cached copy,
+    /// whichever of the two writes it was.
+    pub fn write_back_fat(&mut self, duplicate: Option<BlockIdx>) -> Result<(), D::Error> {
+        let primary = self.fat.block_idx.expect("write_back_fat with no read");
+        let mut result = self.block_device.write(&self.fat.block, primary);
+        if let (Ok(()), Some(duplicate)) = (&result, duplicate) {
+            self.data.evict(duplicate);
+            result = self.block_device.write(&self.fat.block, duplicate);
+        }
         if result.is_err() {
-            self.invalidate();
+            self.fat.block_idx = None;
         }
         result
     }
 
-    /// Forget the cached sector, so the next access reads it from the disk.
+    /// Forget the cached sectors, so the next access reads from the disk.
     pub fn invalidate(&mut self) {
-        self.block_idx = None;
+        self.data.block_idx = None;
+        self.fat.block_idx = None;
     }
 
     /// Access a blank sector
     pub fn blank_mut(&mut self, block_idx: BlockIdx) -> &mut Block {
-        self.block_idx = Some(block_idx);
-        self.block[0].fill(0);
-        &mut self.block[0]
+        self.fat.evict(block_idx);
+        self.data.block_idx = Some(block_idx);
+        self.data.block[0].fill(0);
+        &mut self.data.block[0]
     }
 
     /// Access the block device
     pub fn block_device(&mut self) -> &mut D {
-        // invalidate the cache
-        self.block_idx = None;
-        // give them the block device
+        // The caller may write to it, so neither slot can be trusted after.
+        self.invalidate();
         &mut self.block_device
     }
 
