@@ -704,7 +704,7 @@ impl FatVolume {
                 let this_fat_ent_offset = (fat_offset % Block::LEN_U32) as usize;
                 trace!("Reading FAT for update");
                 let block = block_cache
-                    .read_mut(this_fat_block_num)
+                    .read_fat_mut(this_fat_block_num)
                     .map_err(Error::DeviceError)?;
                 // See <https://en.wikipedia.org/wiki/Design_of_the_FAT_file_system>
                 let entry = match new_value {
@@ -730,7 +730,7 @@ impl FatVolume {
                 let this_fat_ent_offset = (fat_offset % Block::LEN_U32) as usize;
                 trace!("Reading FAT for update");
                 let block = block_cache
-                    .read_mut(this_fat_block_num)
+                    .read_fat_mut(this_fat_block_num)
                     .map_err(Error::DeviceError)?;
                 let entry = match new_value {
                     ClusterId::INVALID => 0x0FFF_FFF6,
@@ -748,11 +748,7 @@ impl FatVolume {
             }
         }
         trace!("Updating FAT");
-        if let Some(duplicate) = second_fat_block_num {
-            block_cache.write_back_with_duplicate(duplicate)?;
-        } else {
-            block_cache.write_back()?;
-        }
+        block_cache.write_back_fat(second_fat_block_num)?;
         Ok(())
     }
 
@@ -774,7 +770,7 @@ impl FatVolume {
                 let this_fat_block_num = self.lba_start + self.fat_start.offset_bytes(fat_offset);
                 let this_fat_ent_offset = (fat_offset % Block::LEN_U32) as usize;
                 trace!("Walking FAT");
-                let block = block_cache.read(this_fat_block_num)?;
+                let block = block_cache.read_fat(this_fat_block_num)?;
                 let fat_entry =
                     LittleEndian::read_u16(&block[this_fat_ent_offset..=this_fat_ent_offset + 1]);
                 match fat_entry {
@@ -797,7 +793,7 @@ impl FatVolume {
                 let this_fat_block_num = self.lba_start + self.fat_start.offset_bytes(fat_offset);
                 let this_fat_ent_offset = (fat_offset % Block::LEN_U32) as usize;
                 trace!("Walking FAT");
-                let block = block_cache.read(this_fat_block_num)?;
+                let block = block_cache.read_fat(this_fat_block_num)?;
                 let fat_entry =
                     LittleEndian::read_u32(&block[this_fat_ent_offset..=this_fat_ent_offset + 3])
                         & 0x0FFF_FFFF;
@@ -2262,7 +2258,7 @@ impl FatVolume {
                         .map_err(|_| Error::ConversionError)?;
                     trace!("Reading block {:?}", this_fat_block_num);
                     let block = block_cache
-                        .read(this_fat_block_num)
+                        .read_fat(this_fat_block_num)
                         .map_err(Error::DeviceError)?;
                     while this_fat_ent_offset <= Block::LEN - 2 && current_cluster.0 < end_cluster.0
                     {
@@ -2296,7 +2292,7 @@ impl FatVolume {
                         .map_err(|_| Error::ConversionError)?;
                     trace!("Reading block {:?}", this_fat_block_num);
                     let block = block_cache
-                        .read(this_fat_block_num)
+                        .read_fat(this_fat_block_num)
                         .map_err(Error::DeviceError)?;
                     while this_fat_ent_offset <= Block::LEN - 4 && current_cluster.0 < end_cluster.0
                     {
@@ -2445,7 +2441,7 @@ impl FatVolume {
                 let fat_offset = cluster.0 * 2;
                 let this_fat_block_num = self.lba_start + self.fat_start.offset_bytes(fat_offset);
                 let this_fat_ent_offset = (fat_offset % Block::LEN_U32) as usize;
-                let block = block_cache.read(this_fat_block_num)?;
+                let block = block_cache.read_fat(this_fat_block_num)?;
                 let entry =
                     LittleEndian::read_u16(&block[this_fat_ent_offset..=this_fat_ent_offset + 1]);
                 Ok(entry == 0x0000)
@@ -2454,7 +2450,7 @@ impl FatVolume {
                 let fat_offset = cluster.0 * 4;
                 let this_fat_block_num = self.lba_start + self.fat_start.offset_bytes(fat_offset);
                 let this_fat_ent_offset = (fat_offset % Block::LEN_U32) as usize;
-                let block = block_cache.read(this_fat_block_num)?;
+                let block = block_cache.read_fat(this_fat_block_num)?;
                 let entry =
                     LittleEndian::read_u32(&block[this_fat_ent_offset..=this_fat_ent_offset + 3])
                         & 0x0FFF_FFFF;

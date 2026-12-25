@@ -1898,7 +1898,7 @@ where
 
     /// Read whole blocks of an open file straight into `blocks`.
     ///
-    /// [`Self::read`] goes through the single-block cache, so however large
+    /// [`Self::read`] goes through the block cache, so however large
     /// its buffer it asks the device for one block at a time, and on an SPI
     /// card each of those is a command and a wait for the data token as well
     /// as the block. This asks for each run of blocks that lie together on
@@ -1952,8 +1952,7 @@ where
                 .min(left_in_file.div_ceil(Block::LEN));
             trace!("Reading {} blocks of file ID {:?}", run, file);
             data.block_cache
-                .block_device()
-                .read(&mut blocks[filled..filled + run], block_idx)
+                .read_past(&mut blocks[filled..filled + run], block_idx)
                 .map_err(Error::DeviceError)?;
             let bytes = (run * Block::LEN).min(left_in_file);
             filled += run;
