@@ -1,7 +1,7 @@
 //! FAT-specific volume support.
 
 use core::convert::TryFrom;
-use core::ops::ControlFlow;
+use core::ops::{ControlFlow, Range};
 
 use byteorder::{ByteOrder, LittleEndian};
 
@@ -577,6 +577,9 @@ pub struct FatVolume {
     pub(crate) fsinfo_dirty: bool,
     /// Number of the next expected free cluster
     pub(crate) next_free_cluster: Option<ClusterId>,
+    /// The two longest runs of clusters searched and found in use since
+    /// mounting. They do not touch, and an empty one is unused.
+    pub(crate) known_full: [Range<u32>; 2],
     /// Total number of clusters
     pub(crate) cluster_count: u32,
     /// Type of FAT
@@ -634,6 +637,46 @@ impl FatVolume {
         }
     }
 
+    /// Remember that every cluster in `run` is in use. Runs that touch are
+    /// joined, and the two longest are kept.
+    fn note_full(&mut self, mut run: Range<u32>) {
+        for known in &mut self.known_full {
+            if run.start <= known.end && known.start <= run.end {
+                run = known.start.min(run.start)..known.end.max(run.end);
+                *known = 0..0;
+            }
+        }
+        let [first, second] = &mut self.known_full;
+        let shorter = if first.len() < second.len() {
+            first
+        } else {
+            second
+        };
+        if run.len() > shorter.len() {
+            *shorter = run;
+        }
+    }
+
+    /// Take `cluster` out of the known full runs.
+    ///
+    /// Both sides of it are worth keeping. The next search goes up from here,
+    /// and on a volume with no room above, it then starts again from the bottom.
+    fn note_free(&mut self, cluster: ClusterId) {
+        let mut runs = self.known_full.iter_mut();
+        if let Some(known) = runs.find(|run| run.contains(&cluster.0)) {
+            let above = cluster.0 + 1..known.end;
+            known.end = cluster.0;
+            self.note_full(above);
+        }
+    }
+
+    /// The end of the known full run that `cluster` is in.
+    fn known_full_until(&self, cluster: ClusterId) -> Option<ClusterId> {
+        let mut runs = self.known_full.iter();
+        runs.find(|run| run.contains(&cluster.0))
+            .map(|run| ClusterId(run.end))
+    }
+
     /// Write a new entry in the FAT
     pub(crate) fn update_fat<D>(
         &mut self,
@@ -644,6 +687,11 @@ impl FatVolume {
     where
         D: BlockDevice,
     {
+        // Forget it before the write, since a write can land and still report
+        // an error.
+        if new_value == ClusterId::EMPTY {
+            self.note_free(cluster);
+        }
         let mut second_fat_block_num = None;
         match &self.fat_specific_info {
             FatSpecificInfo::Fat16(_fat16_info) => {
@@ -2163,7 +2211,28 @@ impl FatVolume {
     }
 
     /// Finds the next free cluster after the start_cluster and before end_cluster
+    ///
+    /// Replacing a file frees clusters below the hint, so this passes over what
+    /// is known to be full, or each search would read past the same files.
     pub(crate) fn find_next_free_cluster<D>(
+        &mut self,
+        block_cache: &mut BlockCache<D>,
+        start_cluster: ClusterId,
+        end_cluster: ClusterId,
+    ) -> Result<ClusterId, Error<D::Error>>
+    where
+        D: BlockDevice,
+    {
+        let found = self.search_free_cluster(block_cache, start_cluster, end_cluster);
+        match &found {
+            Ok(cluster) => self.note_full(start_cluster.0..cluster.0),
+            Err(Error::NotEnoughSpace) => self.note_full(start_cluster.0..end_cluster.0),
+            Err(_) => {}
+        }
+        found
+    }
+
+    fn search_free_cluster<D>(
         &self,
         block_cache: &mut BlockCache<D>,
         start_cluster: ClusterId,
@@ -2176,6 +2245,10 @@ impl FatVolume {
         match &self.fat_specific_info {
             FatSpecificInfo::Fat16(_fat16_info) => {
                 while current_cluster.0 < end_cluster.0 {
+                    if let Some(end) = self.known_full_until(current_cluster) {
+                        current_cluster = end;
+                        continue;
+                    }
                     trace!(
                         "current_cluster={:?}, end_cluster={:?}",
                         current_cluster, end_cluster
@@ -2206,6 +2279,10 @@ impl FatVolume {
             }
             FatSpecificInfo::Fat32(_fat32_info) => {
                 while current_cluster.0 < end_cluster.0 {
+                    if let Some(end) = self.known_full_until(current_cluster) {
+                        current_cluster = end;
+                        continue;
+                    }
                     trace!(
                         "current_cluster={:?}, end_cluster={:?}",
                         current_cluster, end_cluster
@@ -2814,6 +2891,7 @@ where
                 free_clusters_count: None,
                 fsinfo_dirty: false,
                 next_free_cluster: None,
+                known_full: [0..0, 0..0],
                 cluster_count: bpb.total_clusters(),
                 fat_specific_info: FatSpecificInfo::Fat16(Fat16Info {
                     root_entries_count: bpb.root_entries_count(),
@@ -2841,6 +2919,7 @@ where
                 free_clusters_count: None,
                 fsinfo_dirty: false,
                 next_free_cluster: None,
+                known_full: [0..0, 0..0],
                 cluster_count: bpb.total_clusters(),
                 fat_specific_info: FatSpecificInfo::Fat32(Fat32Info {
                     info_location: lba_start + info_location,
