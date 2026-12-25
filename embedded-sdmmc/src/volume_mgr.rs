@@ -2775,6 +2775,7 @@ mod tests {
                     free_clusters_count: None,
                     fsinfo_dirty: false,
                     next_free_cluster: None,
+                    known_full: 0..0,
                     cluster_count: 965_788,
                     fat_specific_info: fat::FatSpecificInfo::Fat32(fat::Fat32Info {
                         first_root_dir_cluster: ClusterId(2),

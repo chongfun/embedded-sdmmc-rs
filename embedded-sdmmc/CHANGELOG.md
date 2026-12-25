@@ -32,6 +32,10 @@ The format is based on [Keep a Changelog] and this project adheres to [Semantic 
 
 ### Fixed
 
+- The search for a free cluster remembers the longest run it found in use and
+  passes over it. Replacing a file frees clusters below the search hint, so
+  rewriting a set of small files read the FAT of every large file after them
+  once per file.
 - Synchronize with upstream's FAT16/FAT32 allocation bounds, ordinary
   delete-and-reclaim, truncated-chain validation and long-name lookup fixes;
   retain the fork's additional crash-recovery and LFN integrity guards.
