@@ -2,7 +2,9 @@
 
 use core::cell::Cell;
 
-use embedded_sdmmc::{Block, BlockCount, BlockDevice, BlockIdx, Mode, VolumeIdx, VolumeManager};
+use embedded_sdmmc::{
+    Block, BlockCount, BlockDevice, BlockIdx, Directory, Mode, VolumeIdx, VolumeManager,
+};
 
 mod utils;
 
@@ -30,11 +32,13 @@ impl<D: BlockDevice> BlockDevice for Counting<D> {
 }
 
 const FILES: usize = 30;
+/// As many clusters as are left.
+const REST: usize = usize::MAX;
 
-/// Writes `FILES` small files, then one of `large` clusters after them, and
-/// returns the reads it takes to replace the small ones in one mount. Each
-/// changes from 3 clusters to `clusters(file)`.
-fn reads_to_replace(large: usize, clusters: impl Fn(usize) -> usize) -> usize {
+/// Returns the reads it takes to replace `FILES` files of 3 clusters with ones
+/// of `clusters(file)`, between large files of `below` and `above` clusters.
+/// `FIRST.BIN` is replaced before counting, so the search has passed them all.
+fn reads_to_replace(below: usize, above: usize, clusters: impl Fn(usize) -> usize) -> usize {
     let disk = utils::make_block_device(utils::DISK_SOURCE).expect("disk image");
     let mut bpb = [Block::new(), Block::new()];
     disk.read(&mut bpb[..1], BlockIdx(0)).expect("read MBR");
@@ -48,59 +52,70 @@ fn reads_to_replace(large: usize, clusters: impl Fn(usize) -> usize) -> usize {
     };
     let manager: VolumeManager<_, _, 4, 4, 1> =
         VolumeManager::new_with_limits(disk, utils::make_time_source(), 0xAA00_0000);
-    let write = |name: &str, clusters: usize| {
-        let volume = manager.open_volume(VolumeIdx(1)).expect("open volume");
-        let root = volume.open_root_dir().expect("open root");
+    // Writes until the volume is full or `clusters` are written.
+    let write = |root: &Directory<_, _, 4, 4, 1>, name: &str, clusters: usize| {
         let file = root
             .open_file_in_dir(name, Mode::ReadWriteCreateOrTruncate)
             .expect("open");
-        file.write(&vec![7; clusters * cluster_bytes])
-            .expect("write");
+        let cluster = vec![7; cluster_bytes];
+        let written = (0..clusters)
+            .take_while(|_| file.write(&cluster).is_ok())
+            .count();
         file.close().expect("close");
+        written
     };
-    for file in 0..FILES {
-        write(&format!("S{file}.BIN"), 3);
-    }
-    if large > 0 {
-        write("LARGE.BIN", large);
+    {
+        let volume = manager.open_volume(VolumeIdx(1)).expect("open volume");
+        let root = volume.open_root_dir().expect("open root");
+        assert_eq!(write(&root, "FIRST.BIN", 3), 3);
+        assert_eq!(write(&root, "BELOW.BIN", below), below);
+        for file in 0..FILES {
+            assert_eq!(write(&root, &format!("S{file}.BIN"), 3), 3);
+        }
+        let written = write(&root, "ABOVE.BIN", above);
+        assert!(written == above || above == REST && written > 1000);
     }
 
-    let before = manager.device(|disk| disk.reads.get());
     let volume = manager.open_volume(VolumeIdx(1)).expect("open volume");
     let root = volume.open_root_dir().expect("open root");
+    assert_eq!(write(&root, "FIRST.BIN", 3), 3);
+    let before = manager.device(|disk| disk.reads.get());
     for at in 0..FILES {
-        let file = root
-            .open_file_in_dir(
-                format!("S{at}.BIN").as_str(),
-                Mode::ReadWriteCreateOrTruncate,
-            )
-            .expect("open");
-        file.write(&vec![8; clusters(at) * cluster_bytes])
-            .expect("write");
-        file.close().expect("close");
+        let clusters = clusters(at);
+        assert_eq!(write(&root, &format!("S{at}.BIN"), clusters), clusters);
     }
     manager.device(|disk| disk.reads.get()) - before
 }
 
-/// Replacing files must not read past the same full clusters for each one. The
-/// second pass allowed covers moving between the FAT on either side of them.
+/// Replacing files must not read past the same full clusters for each one,
+/// whichever side of them the large files are on.
 #[test]
-fn a_large_file_is_searched_past_once() {
-    const LARGE: usize = 80_000;
+fn large_files_are_searched_past_once() {
     // 128 FAT32 entries in a block.
-    let once = LARGE / 128 + 1;
+    const ONCE: usize = 80_000 / 128 + 1;
     for (name, clusters) in [
         ("same", (|_| 3) as fn(usize) -> usize),
         ("longer", |_| 4),
         ("shorter", |_| 2),
         ("mixed", |at| 4 - at % 3),
     ] {
-        let alone = reads_to_replace(0, clusters);
-        let after = reads_to_replace(LARGE, clusters);
-        assert!(
-            after <= alone + 2 * once,
-            "{name}: {after} reads, {alone} with no large file"
-        );
+        let alone = reads_to_replace(0, 0, clusters);
+        for (below, above) in [
+            (0, 80_000),
+            (48_000, 30_000),
+            (30_000, 48_000),
+            (40_000, REST),
+        ] {
+            // Longer files would not fit in a full volume.
+            if above == REST && name != "same" {
+                continue;
+            }
+            let reads = reads_to_replace(below, above, clusters);
+            assert!(
+                reads <= alone + ONCE,
+                "{name}: {reads} reads with {below} clusters below and {above} above, {alone} with no large file"
+            );
+        }
     }
 }
 

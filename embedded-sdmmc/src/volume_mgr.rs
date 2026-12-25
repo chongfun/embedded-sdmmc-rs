@@ -104,6 +104,9 @@ where
     }
 
     /// Temporarily get access to the underlying block device.
+    ///
+    /// Do not change the FAT of an open volume here. A cluster freed this way
+    /// may not be found until the volume is opened again.
     pub fn device<R, F>(&self, f: F) -> R
     where
         F: FnOnce(&mut D) -> R,
@@ -2775,7 +2778,7 @@ mod tests {
                     free_clusters_count: None,
                     fsinfo_dirty: false,
                     next_free_cluster: None,
-                    known_full: 0..0,
+                    known_full: [0..0, 0..0],
                     cluster_count: 965_788,
                     fat_specific_info: fat::FatSpecificInfo::Fat32(fat::Fat32Info {
                         first_root_dir_cluster: ClusterId(2),
