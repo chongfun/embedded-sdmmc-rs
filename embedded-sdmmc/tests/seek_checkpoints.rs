@@ -281,6 +281,63 @@ fn whole_block_reads_leave_checkpoints() {
     }
 }
 
+/// Writing or appending clusters must record checkpoints without wiping
+/// earlier ones, so the first backward seek right after a growing write uses
+/// them.
+#[test]
+fn growing_writes_keep_checkpoints() {
+    let image = image();
+    for partition in 0..2 {
+        let part = Part::new(&image, partition);
+        let step = part.cluster_len();
+        let manager = part.manager();
+        let volume = manager
+            .open_raw_volume(VolumeIdx(partition))
+            .expect("volume");
+        let root = manager
+            .open_root_dir(volume)
+            .expect("root")
+            .to_directory(&manager);
+        let (a, b) = (body(1, 600 * step), body(2, 600 * step));
+        let one = root
+            .open_file_in_dir("A.DAT", Mode::ReadWriteCreate)
+            .expect("open");
+        let two = root
+            .open_file_in_dir("B.DAT", Mode::ReadWriteCreate)
+            .expect("open");
+        interleave(&one, &two, (&a, &b), step);
+        two.close().expect("close");
+
+        // Immediately seek back after the sequential write, before any read
+        // pass has had a chance to rebuild the table.
+        part.disk.reads.take();
+        let mut byte = [0u8; 1];
+        one.seek_from_start(500 * step as u32).expect("seek");
+        one.read(&mut byte).expect("read");
+        assert_eq!(byte[0], a[500 * step]);
+        let fat = part.disk.reads.take();
+        let fat = fat.iter().filter(|at| part.is_fat(**at)).count();
+        assert!(
+            fat <= 2,
+            "partition {partition} after write: {fat} FAT reads"
+        );
+
+        // Appending another cluster must not wipe the table either.
+        one.seek_from_end(0).expect("seek");
+        one.write(&body(3, step)).expect("append");
+        part.disk.reads.take();
+        one.seek_from_start(500 * step as u32).expect("seek");
+        one.read(&mut byte).expect("read");
+        assert_eq!(byte[0], a[500 * step]);
+        let fat = part.disk.reads.take();
+        let fat = fat.iter().filter(|at| part.is_fat(**at)).count();
+        assert!(
+            fat <= 2,
+            "partition {partition} after append: {fat} FAT reads"
+        );
+    }
+}
+
 /// Seeks must follow the chain as it is now, after something other than the
 /// open file has changed it.
 #[test]

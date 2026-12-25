@@ -2050,7 +2050,6 @@ where
                             // answer says nothing about free space, and a
                             // caller told "full" reasonably starts deleting
                             // things to make room.
-                            data.checkpoints.clear_file(file);
                             if let Err(error) = fat.alloc_cluster(
                                 &mut data.block_cache,
                                 Some(current_cluster.1),
