@@ -319,6 +319,91 @@ pub enum Mode {
     ReadWriteCreateOrAppend,
 }
 
+/// How many places along a cluster chain the driver remembers.
+const SEEK_CHECKPOINTS: usize = 16;
+
+/// Places along one open file's cluster chain. A seek behind the current
+/// cluster starts from the nearest one instead of the start of the file.
+///
+/// The open file followed furthest owns the table, since it has the longest
+/// walk to save. A shorter file cannot take it until that file closes.
+///
+/// The checkpoints start one cluster apart. When the file runs past the last
+/// one, the table drops every other one and doubles the spacing.
+#[cfg_attr(feature = "defmt-log", derive(defmt::Format))]
+#[derive(Debug)]
+pub(crate) struct SeekCheckpoints {
+    file: Option<RawFile>,
+    /// The furthest cluster `file` has reached, counting from zero.
+    furthest: u32,
+    /// Clusters between one checkpoint and the next.
+    spacing: u32,
+    /// Entry `i` is the cluster `(i + 1) * spacing` clusters into the file,
+    /// or `EMPTY` before the file passes it.
+    clusters: [ClusterId; SEEK_CHECKPOINTS],
+}
+
+impl SeekCheckpoints {
+    pub(crate) const fn new() -> Self {
+        SeekCheckpoints {
+            file: None,
+            furthest: 0,
+            spacing: 1,
+            clusters: [ClusterId::EMPTY; SEEK_CHECKPOINTS],
+        }
+    }
+
+    /// Forget everything, as any change to a chain requires.
+    pub(crate) fn clear(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Forget `file` if it owns the table.
+    pub(crate) fn clear_file(&mut self, file: RawFile) {
+        if self.file == Some(file) {
+            self.clear();
+        }
+    }
+
+    /// Record that cluster number `index` of `file`, counting from zero, is
+    /// `cluster`.
+    pub(crate) fn passed(&mut self, file: RawFile, index: u32, cluster: ClusterId) {
+        if self.file != Some(file) {
+            if index <= self.furthest {
+                return;
+            }
+            self.clear();
+            self.file = Some(file);
+        }
+        self.furthest = self.furthest.max(index);
+        while index / self.spacing > SEEK_CHECKPOINTS as u32 {
+            for i in 0..SEEK_CHECKPOINTS {
+                self.clusters[i] = match self.clusters.get(2 * i + 1) {
+                    Some(kept) => *kept,
+                    None => ClusterId::EMPTY,
+                };
+            }
+            self.spacing *= 2;
+        }
+        if index != 0 && index % self.spacing == 0 {
+            self.clusters[(index / self.spacing) as usize - 1] = cluster;
+        }
+    }
+
+    /// Return the last checkpoint of `file` at or before its cluster number
+    /// `index`, as its own number and the cluster there.
+    pub(crate) fn at_or_before(&self, file: RawFile, index: u32) -> Option<(u32, ClusterId)> {
+        if self.file != Some(file) {
+            return None;
+        }
+        let reach = ((index / self.spacing) as usize).min(SEEK_CHECKPOINTS);
+        (0..reach)
+            .rev()
+            .find(|&i| self.clusters[i] != ClusterId::EMPTY)
+            .map(|i| ((i as u32 + 1) * self.spacing, self.clusters[i]))
+    }
+}
+
 /// Internal metadata about an open file
 #[cfg_attr(feature = "defmt-log", derive(defmt::Format))]
 #[derive(Debug, Clone)]
